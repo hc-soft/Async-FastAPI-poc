@@ -1,0 +1,78 @@
+name: Test and deploy to Cloud Run
+
+# Secrets and configuration live in GitHub, never in the code:
+#   Settings > Secrets and variables > Actions
+#
+# Secrets
+#   GCP_WORKLOAD_IDENTITY_PROVIDER  projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>
+#   GCP_SERVICE_ACCOUNT             deployer service account e-mail
+#   DATABASE_URL                    postgresql+asyncpg://user:password@host:5432/db
+#   INTERNAL_SECRET                 shared secret between the API and its worker endpoints
+#
+# Variables
+#   DEPLOY_ENABLED                  'true' to enable the deploy job
+#   GCP_PROJECT_ID, GCP_REGION, SERVICE_NAME, ARTIFACT_REPOSITORY
+#   TASKS_QUEUE, TASKS_SERVICE_ACCOUNT, BUCKET
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write   # OIDC token for Workload Identity Federation (no JSON key)
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Unit tests of the matching engine (dummy)
+        run: |
+          pip install pytest
+          PYTHONPATH=matching_generator/src pytest -q matching_generator/tests
+
+  deploy:
+    needs: test
+    if: github.ref == 'refs/heads/main' && vars.DEPLOY_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    env:
+      IMAGE: ${{ vars.GCP_REGION }}-docker.pkg.dev/${{ vars.GCP_PROJECT_ID }}/${{ vars.ARTIFACT_REPOSITORY }}/${{ vars.SERVICE_NAME }}:${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: auth
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - uses: google-github-actions/setup-gcloud@v2
+
+      - name: Build and push the image
+        run: |
+          gcloud auth configure-docker ${{ vars.GCP_REGION }}-docker.pkg.dev --quiet
+          docker build -t "$IMAGE" .
+          docker push "$IMAGE"
+
+      - name: Deploy to Cloud Run
+        uses: google-github-actions/deploy-cloudrun@v2
+        with:
+          service: ${{ vars.SERVICE_NAME }}
+          region: ${{ vars.GCP_REGION }}
+          image: ${{ env.IMAGE }}
+          env_vars: |
+            ENV=cloud
+            ENVIRONMENT=production
+            GCP_PROJECT_ID=${{ vars.GCP_PROJECT_ID }}
+            GCP_LOCATION=${{ vars.GCP_REGION }}
+            TASKS_QUEUE=${{ vars.TASKS_QUEUE }}
+            TASKS_SERVICE_ACCOUNT=${{ vars.TASKS_SERVICE_ACCOUNT }}
+            BUCKET=${{ vars.BUCKET }}
+            DATABASE_URL=${{ secrets.DATABASE_URL }}
+            INTERNAL_SECRET=${{ secrets.INTERNAL_SECRET }}
